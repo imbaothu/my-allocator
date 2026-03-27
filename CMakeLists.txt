@@ -12,6 +12,7 @@ add_executable(allocator
     tests/main.cpp
 )
 target_compile_options(allocator PRIVATE -O2)
+target_link_libraries(allocator PRIVATE pthread)
 
 add_executable(allocator_asan
     src/allocator.cpp
@@ -19,3 +20,4 @@ add_executable(allocator_asan
 )
 target_compile_options(allocator_asan PRIVATE -O1 -fsanitize=address -g)
 target_link_options(allocator_asan PRIVATE -fsanitize=address)
+target_link_libraries(allocator_asan PRIVATE pthread)

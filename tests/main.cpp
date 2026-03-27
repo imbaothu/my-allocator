@@ -150,11 +150,78 @@ void benchmark_large() {
     print_stats("glibc malloc", ss, N);
 }
 
+// ─── Test 5: Multithreaded contention ────────────────────────────────────────
+#include <thread>
+#include <atomic>
+
+void thread_worker_my(int ops, std::atomic<long>& total_ns) {
+    std::vector<long> samples(ops);
+    for (int i = 0; i < ops; i++) {
+        auto t0 = clk::now();
+        void* p = my_malloc(32);
+        samples[i] = std::chrono::duration_cast<ns>(clk::now() - t0).count();
+        my_free(p);
+    }
+    long sum = 0;
+    for (auto x : samples) sum += x;
+    total_ns.fetch_add(sum);
+}
+
+void thread_worker_std(int ops, std::atomic<long>& total_ns) {
+    std::vector<long> samples(ops);
+    for (int i = 0; i < ops; i++) {
+        auto t0 = clk::now();
+        void* p = malloc(32);
+        samples[i] = std::chrono::duration_cast<ns>(clk::now() - t0).count();
+        free(p);
+    }
+    long sum = 0;
+    for (auto x : samples) sum += x;
+    total_ns.fetch_add(sum);
+}
+
+void benchmark_multithreaded(int num_threads) {
+    const int OPS_PER_THREAD = 50000;
+    int total_ops = num_threads * OPS_PER_THREAD;
+    std::cout << "=== [Multithreaded: " << num_threads << " threads x "
+              << OPS_PER_THREAD << " ops, size=32] ===\n";
+
+    // my_malloc
+    std::atomic<long> my_total_ns{0};
+    {
+        std::vector<std::thread> threads;
+        auto wall0 = clk::now();
+        for (int i = 0; i < num_threads; i++)
+            threads.emplace_back(thread_worker_my, OPS_PER_THREAD, std::ref(my_total_ns));
+        for (auto& t : threads) t.join();
+        auto wall_us = std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - wall0).count();
+        long avg_ns = my_total_ns.load() / total_ops;
+        std::cout << "  my_malloc  avg/op: " << avg_ns << " ns  wall: " << wall_us << " us\n";
+    }
+
+    // glibc malloc
+    std::atomic<long> std_total_ns{0};
+    {
+        std::vector<std::thread> threads;
+        auto wall0 = clk::now();
+        for (int i = 0; i < num_threads; i++)
+            threads.emplace_back(thread_worker_std, OPS_PER_THREAD, std::ref(std_total_ns));
+        for (auto& t : threads) t.join();
+        auto wall_us = std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - wall0).count();
+        long avg_ns = std_total_ns.load() / total_ops;
+        std::cout << "  glibc      avg/op: " << avg_ns << " ns  wall: " << wall_us << " us\n";
+    }
+    std::cout << "\n";
+}
+
 int main() {
-    allocator_init(); // pre-warm slabs before any benchmark
+    allocator_init();
     benchmark_reuse();
     benchmark_bulk();
     benchmark_mixed_sizes();
     benchmark_large();
+    benchmark_multithreaded(2);
+    benchmark_multithreaded(4);
+    benchmark_multithreaded(8);
     return 0;
 }
