@@ -1,143 +1,167 @@
 #include "allocator.h"
 #include <sys/mman.h>
+#include <cstring>
+#include <cassert>
 
-Block* global_base = nullptr;
-static char* heap_start = nullptr;
-static char* heap_end = nullptr;
-static char* heap_current = nullptr;
+// ─── Per-class free lists ─────────────────────────────────────────────────────
+// free_lists[i] = head of the free list for SIZE_CLASSES[i]
+static Block* free_lists[NUM_CLASSES] = {};
 
-const size_t CHUNK_SIZE = 4096;
+// ─── Slab state (one active slab per class) ───────────────────────────────────
+static char* slab_current[NUM_CLASSES] = {};
+static char* slab_end[NUM_CLASSES]     = {};
 
-void* request_memory(size_t size) {
-    void* ptr = mmap(
-        nullptr,
-        size,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0
-    );
+// ─── Helpers ──────────────────────────────────────────────────────────────────
 
-    if (ptr == MAP_FAILED) {
-        return nullptr;
+static void* raw_mmap(size_t size) {
+    void* p = mmap(nullptr, size,
+                   PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS,
+                   -1, 0);
+    return (p == MAP_FAILED) ? nullptr : p;
+}
+
+// Round size up to the next size class; return its index.
+// Returns -1 if size > LARGE_THRESHOLD.
+int size_class_index(size_t size) {
+    for (int i = 0; i < (int)NUM_CLASSES; i++) {
+        if (size <= SIZE_CLASSES[i]) return i;
+    }
+    return -1; // large
+}
+
+// ─── Init: pre-warm all slabs ─────────────────────────────────────────────────
+// Call once before benchmarking to eliminate cold-start mmap spikes from p999.
+void allocator_init() {
+    for (int i = 0; i < (int)NUM_CLASSES; i++) {
+        char* mem = (char*)raw_mmap(CHUNK_SIZE);
+        if (!mem) continue;
+        slab_current[i] = mem;
+        slab_end[i]     = mem + CHUNK_SIZE;
+    }
+}
+
+// ─── Small/medium allocation ──────────────────────────────────────────────────
+
+// Pop a block from the free list for class `cls`.
+Block* find_free_block(int cls) {
+    Block* b = free_lists[cls];
+    if (b) {
+        free_lists[cls] = b->next;
+        b->next = nullptr;
+        b->free = false;
+    }
+    return b;
+}
+
+// Carve one block out of the current slab for class `cls`.
+// If the slab is exhausted, allocate a new one.
+Block* carve_from_slab(int cls) {
+    size_t payload  = SIZE_CLASSES[cls];
+    size_t needed   = sizeof(Block) + payload;
+
+    // Need a new slab?
+    if (slab_current[cls] == nullptr ||
+        slab_current[cls] + needed > slab_end[cls]) {
+
+        size_t slab_size = CHUNK_SIZE;
+        // Make sure at least one block fits
+        if (slab_size < needed) slab_size = needed;
+
+        char* mem = (char*)raw_mmap(slab_size);
+        if (!mem) return nullptr;
+
+        slab_current[cls] = mem;
+        slab_end[cls]     = mem + slab_size;
     }
 
-    return ptr;
+    Block* b = (Block*)slab_current[cls];
+    slab_current[cls] += needed;
+
+    b->size = payload;
+    b->free = false;
+    b->next = nullptr;
+    return b;
 }
 
-Block* find_free_block(size_t size) {
-    Block* current = global_base;
+// Push a block back onto the free list for its class.
+void return_to_bin(Block* block) {
+    int cls = size_class_index(block->size);
+    assert(cls >= 0); // should never be called for large blocks
 
-    while (current != nullptr) {
-        if (current->free && current->size >= size) {
-            return current;
-        }
-        current = current->next;
-    }
-
-    return nullptr;
+    block->free = true;
+    block->next = free_lists[cls];
+    free_lists[cls] = block;
 }
 
-Block* request_block(size_t size) {
-    size_t total_size = sizeof(Block) + size;
+// ─── Large allocation (> LARGE_THRESHOLD) ────────────────────────────────────
+// Each large alloc gets its own mmap region; header sits at the front.
 
-    void* mem = request_memory(total_size);
-    if (!mem) return nullptr;
+void* large_alloc(size_t size) {
+    size_t total = sizeof(Block) + size;
+    Block* b = (Block*)raw_mmap(total);
+    if (!b) return nullptr;
 
-    Block* block = (Block*)mem;
-    block->size = size;
-    block->free = false;
-    block->next = nullptr;
-
-    return block;
+    b->size = size;
+    b->free = false;
+    b->next = nullptr;
+    return (void*)(b + 1);
 }
+
+void large_free(Block* block) {
+    size_t total = sizeof(Block) + block->size;
+    munmap(block, total);
+}
+
+// ─── Public API ───────────────────────────────────────────────────────────────
 
 void* my_malloc(size_t size) {
     if (size == 0) return nullptr;
 
-    Block* block = find_free_block(size);
+    int cls = size_class_index(size);
 
-    if (block != nullptr) {
-        split_block(block, size);
-        block->free = false;
-        return (void*)(block + 1);
+    if (cls < 0) {
+        // Large allocation
+        return large_alloc(size);
     }
 
-    block = (Block*) request_from_chunk(size);
-    if (!block) return nullptr;
+    // Try free list first (O(1))
+    Block* b = find_free_block(cls);
+    if (b) return (void*)(b + 1);
 
-    if (global_base == nullptr) {
-        global_base = block;
-    } else {
-        Block* current = global_base;
-        while (current->next != nullptr) {
-            current = current->next;
-        }
-        current->next = block;
-    }
+    // Carve from slab
+    b = carve_from_slab(cls);
+    if (!b) return nullptr;
 
-    return (void*)(block + 1);
+    return (void*)(b + 1);
 }
+
 void my_free(void* ptr) {
     if (!ptr) return;
 
-    Block* block = (Block*)ptr - 1;
-    block->free = true;
-    coalesce_free_blocks();
-}
-void coalesce_free_blocks() {
-    Block* current = global_base;
+    Block* b = (Block*)ptr - 1;
 
-    while (current != nullptr && current->next != nullptr) {
-        char* current_end = (char*)(current + 1) + current->size;
-        Block* next_block = current->next;
-
-        if (current->free && next_block->free &&
-            current_end == (char*)next_block) {
-            
-            current->size += sizeof(Block) + next_block->size;
-            current->next = next_block->next;
-        } else {
-            current = current->next;
-        }
-    }
-}
-void split_block(Block* block, size_t size) {
-    if (block->size < size + sizeof(Block) + 1) {
+    if (b->size > LARGE_THRESHOLD) {
+        large_free(b);
         return;
     }
 
-    char* block_start = (char*)(block + 1);
-    Block* new_block = (Block*)(block_start + size);
-
-    new_block->size = block->size - size - sizeof(Block);
-    new_block->free = true;
-    new_block->next = block->next;
-
-    block->size = size;
-    block->next = new_block;
+    return_to_bin(b);
 }
 
-void* request_from_chunk(size_t size) {
-    size_t total_size = sizeof(Block) + size;
+void* my_realloc(void* ptr, size_t new_size) {
+    if (!ptr)     return my_malloc(new_size);
+    if (!new_size) { my_free(ptr); return nullptr; }
 
-    // If no chunk yet OR not enough space → get new chunk
-    if (heap_current == nullptr || heap_current + total_size > heap_end) {
-        void* mem = request_memory(CHUNK_SIZE);
-        if (!mem) return nullptr;
+    Block* b = (Block*)ptr - 1;
 
-        heap_start = (char*)mem;
-        heap_current = heap_start;
-        heap_end = heap_start + CHUNK_SIZE;
-    }
+    // Already fits in same size class — no-op
+    if (new_size <= b->size) return ptr;
 
-    // allocate from chunk
-    Block* block = (Block*)heap_current;
-    heap_current += total_size;
+    void* new_ptr = my_malloc(new_size);
+    if (!new_ptr) return nullptr;
 
-    block->size = size;
-    block->free = false;
-    block->next = nullptr;
-
-    return block;
+    memcpy(new_ptr, ptr, b->size);
+    my_free(ptr);
+    return new_ptr;
 }
