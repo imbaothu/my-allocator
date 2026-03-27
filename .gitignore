@@ -1,0 +1,9 @@
+build/
+CMakeFiles/
+CMakeCache.txt
+build.ninja
+.ninja_log
+.ninja_deps
+cmake_install.cmake
+allocator
+.DS_Store

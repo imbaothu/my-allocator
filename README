@@ -1,0 +1,33 @@
+## Benchmark Results
+
+### Reuse-heavy workload
+
+my_malloc: ~1500 us  
+malloc: ~13000 us
+
+→ Faster due to block reuse and avoiding repeated allocator overhead.
+
+### Bulk allocation workload
+
+my_malloc: ~716000 us  
+malloc: ~1300 us
+
+→ Much slower due to linear free list traversal and lack of optimized allocation strategy.
+
+### Mixed-size workload
+
+my_malloc: ~699000 us  
+malloc: ~1400 us
+
+→ Highlights fragmentation and inefficiency in searching for appropriately sized blocks.
+
+## Observations
+
+- Custom allocator performs well in reuse-heavy scenarios.
+- Performance degrades significantly in bulk and mixed workloads.
+- Primary bottleneck: linear scan in free list (`find_free_block`).
+
+## Next Steps
+
+- Implement segregated free lists (size classes)
+- Reduce search time from O(n) to O(1)-like behavior
